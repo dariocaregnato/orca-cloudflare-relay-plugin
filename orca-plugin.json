@@ -47,6 +47,10 @@
       {
         "id": "cloudflare-relay.status",
         "title": "Cloudflare Relay: Show status"
+      },
+      {
+        "id": "cloudflare-relay.cleanupRoute",
+        "title": "Cloudflare Relay: Clean up a tunnel route"
       }
     ],
     "statusBarItems": [
@@ -119,10 +123,26 @@
       {
         "key": "hostname",
         "title": "Advanced: Public hostname (tunnel on your domain)",
-        "description": "Only for \"Tunnel on your domain\"; set it in the panel. An unused hostname in a domain on your Cloudflare account, for example orca.example.com.",
+        "description": "Only for \"Tunnel on your domain\"; set it in the panel. Must be a dedicated, unused Orca subdomain on your Cloudflare account (for example orca.example.com) and never shared with another service.",
         "type": "string",
         "placeholder": "orca.example.com",
         "maxLength": 253
+      },
+      {
+        "key": "hostnamePrefix",
+        "title": "Advanced: Default Orca subdomain prefix",
+        "description": "Only for \"Tunnel on your domain\": dedicated subdomain prefix used when suggesting or expanding a base domain (for example \"orca\" turns example.com into orca.example.com).",
+        "type": "string",
+        "default": "orca",
+        "maxLength": 63
+      },
+      {
+        "key": "protectedHostnames",
+        "title": "Advanced: Protected hostnames (never publish)",
+        "description": "Optional comma-separated list of hostnames belonging to other services (for example ha.example.com) that Orca must never publish or modify.",
+        "type": "string",
+        "default": "",
+        "maxLength": 1024
       },
       {
         "key": "tunnelName",

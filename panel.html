@@ -254,8 +254,13 @@
 
         <!-- Tunnel on your domain -->
         <div id="w2-named" class="hidden">
-          <label class="field" for="hostname">Public hostname</label>
+          <label class="field" for="hostname">Dedicated Orca public hostname</label>
           <input id="hostname" type="text" placeholder="orca.example.com" autocomplete="off" />
+          <p class="muted hint" style="margin-top:4px">Use a dedicated subdomain for Orca (for example <code class="inline">orca.example.com</code>). Never reuse a hostname belonging to another service (such as Home Assistant). Entering your root domain automatically uses <code class="inline">orca.&lt;domain&gt;</code>.</p>
+          <div id="hostname-suggestion-wrap" class="row hidden" style="margin-top:6px">
+            <span class="muted hint">Suggested dedicated hostname: <code class="inline" id="hostname-suggestion-value"></code></span>
+            <button id="hostname-use-suggestion" type="button">Use suggested</button>
+          </div>
           <div id="named-auto">
           <div id="named-token-entry">
             <ol class="guide" style="margin-top:10px">
@@ -394,6 +399,15 @@
       <p class="muted" id="summary-detail" style="margin:4px 0 6px"></p>
       <p class="muted" style="margin:0">Version <span id="version"></span> · <span id="update-check-text">Checking for updates…</span> <button class="link" id="check-updates">Check now</button></p>
       <div class="row" style="margin-top:8px"><button id="remove" class="danger">Remove setup</button></div>
+      <details id="named-cleanup-details" class="hidden" style="margin-top:10px">
+        <summary class="muted">Clean up a tunnel route</summary>
+        <p class="muted hint" style="margin-top:6px">Inspect the routes published on your Orca tunnel and remove a conflicting hostname (for example <code class="inline">ha.example.com</code>) without touching any other tunnel.</p>
+        <div class="row" style="margin-top:6px">
+          <button id="inspect-routes" type="button">Inspect Orca tunnel routes</button>
+        </div>
+        <p id="cleanup-status" class="muted hint" style="margin-top:6px"></p>
+        <div id="cleanup-routes" style="margin-top:6px"></div>
+      </details>
       <p id="summary-error" class="error-text" style="margin-top:6px"></p>
     </div>
 
@@ -801,6 +815,7 @@
           : m === 'custom' && snap.custom ? `${snap.custom.endpoint} · you run the tunnel/proxy`
           : m === 'quick' ? 'Random trycloudflare.com address; pair again after each restart.' : ''
         show($('remove'), Boolean(snap.named || snap.worker || snap.custom))
+        show($('named-cleanup-details'), m === 'named' && Boolean(snap.named && !snap.named.manual))
         show($('disconnect-all-wrap'), m === 'worker' && Boolean(snap.worker))
         if (snap.version) $('version').textContent = snap.version
       }
@@ -886,6 +901,7 @@
           tokenState = { checked: false, valid: false }
           show($('account-choice'), false)
           show($('worker-name-field'), false)
+          show($('hostname-suggestion-wrap'), false)
           applySnapshot(result)
           goto(3)
           checkSavedToken()
@@ -908,9 +924,131 @@
           show($('worker-name-field'), true)
           $('w2-error').textContent = result.error
           checkSavedToken()
+        } else if (result.needs === 'hostname') {
+          if (result.suggestedHostname) {
+            $('hostname-suggestion-value').textContent = result.suggestedHostname
+            show($('hostname-suggestion-wrap'), true)
+          }
+          $('w2-error').textContent = result.error
         } else {
+          show($('hostname-suggestion-wrap'), false)
           $('w2-error').textContent = result.error
         }
+      }))
+
+      $('hostname-use-suggestion').addEventListener('click', () => {
+        const suggested = $('hostname-suggestion-value').textContent.trim()
+        if (suggested) {
+          $('hostname').value = suggested
+          show($('hostname-suggestion-wrap'), false)
+          $('w2-error').textContent = ''
+          $('hostname').focus()
+        }
+      })
+
+      /* ================= Named tunnel route cleanup (with explicit confirmation) ================= */
+      function renderRouteCleanup(inspection) {
+        const box = $('cleanup-routes')
+        box.replaceChildren()
+        if (!inspection || !inspection.found) {
+          $('cleanup-status').className = 'muted hint'
+          $('cleanup-status').textContent = 'No matching Orca tunnel was found in your Cloudflare account.'
+          return
+        }
+        const routes = inspection.routes || []
+        const otherTunnels = inspection.otherTunnels || []
+        $('cleanup-status').className = 'muted hint'
+        $('cleanup-status').textContent = routes.length
+          ? `Tunnel "${inspection.tunnel.name}" currently publishes ${routes.length} route(s). Other tunnels are never modified.`
+          : `Tunnel "${inspection.tunnel.name}" has no published hostname routes.`
+        for (const route of routes) {
+          const item = el('div', 'card')
+          item.style.margin = '6px 0'
+          const head = el('div', 'row spread')
+          head.appendChild(el('b', 'mono', route.hostname))
+          if (route.isReservedService) head.appendChild(el('span', 'badge error', 'Reserved service name'))
+          item.appendChild(head)
+          const dnsText = route.dns
+            ? (route.dns.pointsToThisTunnel
+              ? `DNS CNAME currently points to this Orca tunnel (${route.dns.content}).`
+              : `DNS CNAME points to ${route.dns.targetTunnelName ? `tunnel "${route.dns.targetTunnelName}"` : route.dns.content}.`)
+            : 'No CNAME record found for this hostname.'
+          item.appendChild(el('p', 'muted hint', `Service: ${route.service || '(unknown)'} · ${dnsText}`))
+
+          let dnsSelect = null
+          if (route.dns && route.dns.pointsToThisTunnel) {
+            const label = el('label', 'field', 'DNS CNAME action when removing this route:')
+            dnsSelect = el('select')
+            const optLeave = el('option', '', 'Leave DNS CNAME unchanged')
+            optLeave.value = 'leave'
+            dnsSelect.appendChild(optLeave)
+            for (const other of otherTunnels) {
+              const opt = el('option', '', `Restore DNS CNAME to tunnel "${other.name}"`)
+              opt.value = `restore:${other.id}`
+              dnsSelect.appendChild(opt)
+            }
+            const optDel = el('option', '', 'Delete DNS CNAME pointing to Orca tunnel')
+            optDel.value = 'delete'
+            dnsSelect.appendChild(optDel)
+            item.append(label, dnsSelect)
+          }
+
+          const actions = el('div', 'row')
+          actions.style.marginTop = '8px'
+          const askBtn = el('button', 'danger', `Remove ${route.hostname}`)
+          const confirmWrap = el('div', 'row hidden')
+          confirmWrap.style.marginTop = '8px'
+          const confirmMsg = el('span', 'error-text', `Confirm removing ${route.hostname} from "${inspection.tunnel.name}"? Other tunnels are untouched.`)
+          const yesBtn = el('button', 'danger', 'Confirm removal')
+          const cancelBtn = el('button', '', 'Cancel')
+          confirmWrap.append(confirmMsg, yesBtn, cancelBtn)
+          actions.appendChild(askBtn)
+          item.append(actions, confirmWrap)
+
+          askBtn.addEventListener('click', () => {
+            show(actions, false)
+            show(confirmWrap, true)
+          })
+          cancelBtn.addEventListener('click', () => {
+            show(confirmWrap, false)
+            show(actions, true)
+          })
+          yesBtn.addEventListener('click', () => withButton(yesBtn, async () => {
+            const choice = dnsSelect ? dnsSelect.value : 'leave'
+            const isRestore = choice.startsWith('restore:')
+            const payload = {
+              hostname: route.hostname,
+              confirmed: true,
+              dnsAction: isRestore ? 'restore' : choice,
+              ...(isRestore ? { restoreDnsToTunnelId: choice.slice('restore:'.length) } : {})
+            }
+            const result = await request('cleanup-named-route', payload, 60000)
+            if (!result.ok) {
+              $('cleanup-status').className = 'error-text'
+              $('cleanup-status').textContent = result.error
+              show(confirmWrap, false)
+              show(actions, true)
+              return
+            }
+            applySnapshot(result)
+            $('cleanup-status').className = 'ok'
+            $('cleanup-status').textContent = `✓ Removed ${result.cleanup.removedHostname} from "${result.cleanup.tunnelName}" (DNS: ${result.cleanup.dnsStatus}).`
+            box.replaceChildren()
+          }))
+          box.appendChild(item)
+        }
+      }
+
+      $('inspect-routes').addEventListener('click', () => withButton($('inspect-routes'), async () => {
+        $('cleanup-status').className = 'muted hint'
+        $('cleanup-status').textContent = 'Inspecting Orca tunnel routes (read-only)…'
+        const result = await request('inspect-named-routes', {}, 30000)
+        if (!result.ok) {
+          $('cleanup-status').className = 'error-text'
+          $('cleanup-status').textContent = result.error
+          return
+        }
+        renderRouteCleanup(result.inspection)
       }))
 
       /* ================= Normal view actions ================= */
@@ -971,7 +1109,7 @@
           $('plugin-update-other').open = status === 'approval_required' || status === 'failed'
           const added = (plugin.added || []).join(', ')
           $('plugin-update-status').textContent = plugin.isDev
-            ? 'This is a development copy: pull the repository to update it.'
+            ? 'Installed from your fork folder. To update: review the new version, run "git merge upstream/main" in the repository folder, then reinstall the plugin with the approval Orca prints.'
             : {
                 idle: plugin.mandatory
                   ? 'This version has a known security problem, so the relay is off until you update. Takes a few seconds; your setup and paired phones are kept.'

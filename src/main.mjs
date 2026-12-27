@@ -1,11 +1,19 @@
 import {
+  DEFAULT_HOSTNAME_PREFIX,
+  HostnameConflictError,
   TUNNEL_TOKEN_TEMPLATE_URL,
   createCloudflareClient,
   deleteNamedTunnel,
+  findZone,
+  inspectNamedTunnelRoutes,
   normalizeHostname,
+  normalizeHostnamePrefix,
   parseTunnelToken,
   provisionNamedTunnel,
+  removeTunnelHostnameRoute,
+  suggestOrcaHostname,
   updateTunnelPort,
+  validateDedicatedOrcaHostname,
   verifyCloudflareToken
 } from './cloudflare-api.mjs'
 import { CustomEndpoint, normalizeCustomEndpoint } from './custom-endpoint.mjs'
@@ -150,6 +158,14 @@ export default function activate(orca) {
     return {
       mode: currentMode,
       hostname: typeof all.hostname === 'string' ? all.hostname.trim() : '',
+      hostnamePrefix: (() => {
+        try {
+          return normalizeHostnamePrefix(all.hostnamePrefix)
+        } catch {
+          return DEFAULT_HOSTNAME_PREFIX
+        }
+      })(),
+      protectedHostnames: typeof all.protectedHostnames === 'string' ? all.protectedHostnames.trim() : '',
       tunnelName: (typeof all.tunnelName === 'string' && all.tunnelName.trim()) || 'orca-desktop',
       workerName: (typeof all.workerName === 'string' && all.workerName.trim()) || 'orca-relay',
       autoStart: all.autoStart !== false,
@@ -327,6 +343,20 @@ export default function activate(orca) {
       const token = await orca.secrets.get(KEYS.tunnelToken)
       if (!named?.tunnelId || !token) {
         throw new SetupRequired('Your Cloudflare tunnel is not set up yet. Finish it in Setup.')
+      }
+      try {
+        validateDedicatedOrcaHostname(named.hostname, {
+          zoneName: named.zoneName ?? null,
+          prefix: config.hostnamePrefix,
+          protectedHostnames: config.protectedHostnames
+        })
+      } catch (error) {
+        if (error instanceof HostnameConflictError) {
+          throw new SetupRequired(
+            `${error.message} Open "Clean up a tunnel route" in the panel to remove ${named.hostname} from ${named.tunnelName || config.tunnelName}, then set a dedicated Orca hostname.`
+          )
+        }
+        throw error
       }
       if (named.port !== port) {
         const request = await cloudflareRequest()
@@ -572,12 +602,16 @@ export default function activate(orca) {
   }
 
   async function setupNamed(input) {
-    const hostname = normalizeHostname(input?.hostname)
+    const config = await settings()
+    const inputHostname = normalizeHostname(input?.hostname)
     if (typeof input?.tunnelToken === 'string' && input.tunnelToken.trim()) {
       // Manual: the person created the tunnel and its public hostname in Cloudflare themselves;
       // the plugin only runs cloudflared with that tunnel's token (no API token at all).
+      const hostname = validateDedicatedOrcaHostname(inputHostname, {
+        prefix: config.hostnamePrefix,
+        protectedHostnames: config.protectedHostnames
+      })
       const parsed = parseTunnelToken(input.tunnelToken)
-      const config = await settings()
       const port = await orcaPort(config)
       await orca.secrets.set(KEYS.tunnelToken, parsed.token)
       await saveState(KEYS.named, { hostname, tunnelId: parsed.tunnelId, accountId: parsed.accountId, port, manual: true, tunnelName: '(created in Cloudflare)' })
@@ -587,15 +621,106 @@ export default function activate(orca) {
     await saveApiToken(input)
     const request = await cloudflareRequest()
     if (!request) throw new Error('Paste a Cloudflare API token first.')
-    const config = await settings()
     const port = await orcaPort(config)
     use(tunnel)
-    tunnel.setStatus({ state: 'starting', mode: 'named', message: `Creating tunnel for ${hostname}…` })
-    const result = await provisionNamedTunnel({ request, hostname, tunnelName: config.tunnelName, port })
+    tunnel.setStatus({ state: 'starting', mode: 'named', message: `Checking hostname and creating tunnel for ${inputHostname}…` })
+    const result = await provisionNamedTunnel({
+      request,
+      hostname: inputHostname,
+      tunnelName: config.tunnelName,
+      port,
+      hostnamePrefix: config.hostnamePrefix,
+      protectedHostnames: config.protectedHostnames
+    })
     await orca.secrets.set(KEYS.tunnelToken, result.token)
     const { token: _token, ...stored } = result
     await saveState(KEYS.named, { ...stored, port })
-    await orca.settings.set('hostname', hostname)
+    await orca.settings.set('hostname', result.hostname)
+  }
+
+  async function namedCleanupClient(input) {
+    const candidate = typeof input?.apiToken === 'string' && input.apiToken.trim()
+    const token = candidate || (await orca.secrets.get(KEYS.apiToken))
+    if (!token) throw new Error('A Cloudflare API token is needed to inspect or clean up tunnel routes.')
+    return createCloudflareClient(token)
+  }
+
+  async function resolveNamedTunnelContext(request, input) {
+    const config = await settings()
+    const named = (await orca.storage.get(KEYS.named)) ?? null
+    let accountId = named?.accountId ?? null
+    let zoneId = named?.zoneId ?? null
+    const lookupHost = (typeof input?.hostname === 'string' && input.hostname.trim()) || named?.hostname || config.hostname
+    if ((!accountId || !zoneId) && lookupHost) {
+      const zone = await findZone(request, normalizeHostname(lookupHost))
+      accountId = accountId ?? zone.account?.id ?? null
+      zoneId = zoneId ?? zone.id ?? null
+    }
+    if (!accountId) {
+      throw new Error('Could not determine the Cloudflare account for the Orca tunnel. Enter the conflicting hostname or run Setup first.')
+    }
+    return {
+      config,
+      named,
+      accountId,
+      zoneId,
+      tunnelId: named?.manual ? null : (named?.tunnelId ?? null),
+      tunnelName: (named?.manual ? null : named?.tunnelName) || config.tunnelName
+    }
+  }
+
+  /** Read-only inspection of routes published on the Orca tunnel (never modifies Cloudflare). */
+  async function inspectNamedRoutes(input) {
+    const request = await namedCleanupClient(input)
+    const ctx = await resolveNamedTunnelContext(request, input)
+    const inspection = await inspectNamedTunnelRoutes({
+      request,
+      accountId: ctx.accountId,
+      zoneId: ctx.zoneId,
+      tunnelId: ctx.tunnelId,
+      tunnelName: ctx.tunnelName
+    })
+    return { inspection }
+  }
+
+  /**
+   * Removes a specific hostname route from the Orca tunnel only (never touches other tunnels).
+   * Requires explicit confirmation (`confirmed: true`) before modifying Cloudflare.
+   */
+  async function cleanupNamedRoute(input) {
+    if (input?.confirmed !== true) {
+      throw new Error('Explicit confirmation is required before removing an existing route from Cloudflare.')
+    }
+    const hostname = normalizeHostname(input?.hostname)
+    const request = await namedCleanupClient(input)
+    const ctx = await resolveNamedTunnelContext(request, { hostname })
+    if (ctx.named?.hostname?.toLowerCase() === hostname && active === tunnel) {
+      tunnel.stop({ silent: true })
+      await orca.storage.set(KEYS.enabled, false)
+    }
+    const dnsAction = typeof input?.dnsAction === 'string' ? input.dnsAction : 'leave'
+    const restoreDnsToTunnelId = typeof input?.restoreDnsToTunnelId === 'string' && input.restoreDnsToTunnelId.trim()
+      ? input.restoreDnsToTunnelId.trim()
+      : null
+    const cleanup = await removeTunnelHostnameRoute({
+      request,
+      accountId: ctx.accountId,
+      zoneId: ctx.zoneId,
+      tunnelId: ctx.tunnelId,
+      tunnelName: ctx.tunnelName,
+      hostname,
+      dnsAction,
+      restoreDnsToTunnelId
+    })
+    if (ctx.named?.hostname?.toLowerCase() === cleanup.removedHostname) {
+      const suggested = suggestOrcaHostname(cleanup.removedHostname, ctx.config.hostnamePrefix, ctx.named.zoneName ?? null)
+      await orca.storage.delete(KEYS.named)
+      await orca.storage.delete(KEYS.setupComplete)
+      await orca.settings.set('hostname', suggested)
+      await refreshConfigured()
+    }
+    log(`Removed route ${cleanup.removedHostname} from tunnel ${cleanup.tunnelName} (DNS: ${cleanup.dnsStatus}).`)
+    return { cleanup, ...(await snapshot()) }
   }
 
   /**
@@ -980,7 +1105,7 @@ export default function activate(orca) {
   async function updatePluginNow() {
     const plugin = updates.plugin
     if (!plugin?.available) throw new Error('This is already the newest version.')
-    if (plugin.isDev) throw new Error('This is a development copy: pull the repository to update it.')
+    if (plugin.isDev) throw new Error('Installed from your fork folder. To update: review the new version, run "git merge upstream/main" in the repository folder, then reinstall the plugin with the approval Orca prints.')
     const config = await settings()
     const cli = findOrcaCli({ override: config.orcaCliPath || undefined })
     ownKey ??= cli ? await findOwnPluginKey({ cli, pluginId: MANIFEST.id, version: PLUGIN_VERSION }).catch(() => null) : null
@@ -1079,6 +1204,7 @@ export default function activate(orca) {
           // Structured follow-ups the panel can ask about instead of a dead-end message.
           ...(error instanceof AccountChoiceRequired ? { needs: 'account', accounts: error.accounts } : {}),
           ...(error instanceof WorkerNameTaken ? { needs: 'worker-name' } : {}),
+          ...(error instanceof HostnameConflictError ? { needs: 'hostname', suggestedHostname: error.suggestedHostname } : {}),
           ...(await snapshot().catch(() => ({})))
         }
       }
@@ -1090,7 +1216,7 @@ export default function activate(orca) {
     await exclusive(() => setup(input)).catch((error) => {
       // A rejected setup (e.g. no token pasted) must not mark a still-running relay as failed.
       // A follow-up question (which account? another name?) is not a failure of the relay.
-      const question = error instanceof AccountChoiceRequired || error instanceof WorkerNameTaken
+      const question = error instanceof AccountChoiceRequired || error instanceof WorkerNameTaken || error instanceof HostnameConflictError
       if (question && !active.wanted) active.setStatus({ state: 'stopped', message: null })
       else if (!active.wanted) fail(error, { needsSetup: true })
       throw error
@@ -1140,6 +1266,8 @@ export default function activate(orca) {
     await invalidatePairingCode('hidden')
     return {}
   })
+  handle('inspect-named-routes', inspectNamedRoutes)
+  handle('cleanup-named-route', async (input) => exclusive(() => cleanupNamedRoute(input)))
   handle('remove', async (input) => {
     await saveApiToken(input)
     await exclusive(removeSetup)
@@ -1199,6 +1327,14 @@ export default function activate(orca) {
     return status.state === 'connected'
       ? `Cloudflare Relay is connected: ${status.endpoint} → 127.0.0.1:${status.port}`
       : `Cloudflare Relay is ${status.state}${status.message ? `: ${status.message}` : ''}`
+  })
+  orca.commands.register('cloudflare-relay.cleanupRoute', async () => {
+    try {
+      await openPanel()
+      return 'Open "Clean up a tunnel route" in the Cloudflare Relay panel to inspect and confirm removing a conflicting route from your Orca tunnel.'
+    } catch (error) {
+      return `Open the Cloudflare Relay panel from the right sidebar and use "Clean up a tunnel route" (${errorMessage(error)}).`
+    }
   })
 
   // Check the relay Worker shortly after start, then periodically (the worker stays resident).
